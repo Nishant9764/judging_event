@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head><%- include("partials/head", { title }) %></head>
+  <body class="solo">
+    <main class="enter">
+      <%- include("partials/flower") %>
+      <h1><%= title %></h1>
+      <p class="muted"><%= message %> (Error <%= status %>)</p>
+      <div class="row">
+        <a class="btn primary" href="/">Back to home</a>
+        <% if (status !== 404) { %><a class="btn" href="">Try again</a><% } %>
+      </div>
+    </main>
+  </body>
+</html>

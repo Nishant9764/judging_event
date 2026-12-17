@@ -1,0 +1,11 @@
+<%# Petals in the five festival colours around the deity photo %>
+<div class="flower">
+  <svg viewBox="0 0 500 500" aria-hidden="true">
+    <% const colours = locals.onBlue ? ["amber", "pink", "teal", "coral"] : ["blue", "amber", "pink", "teal", "coral"];
+       const count = locals.onBlue ? 12 : 15;
+       for (let n = 0; n < count; n++) { %>
+    <g transform="rotate(<%= (360 / count) * n %> 250 250)"><path class="petal" style="animation-delay:<%= n * 40 %>ms" fill="var(--c-<%= colours[n % colours.length] %>)" d="M250 160 C 208 120 212 40 250 6 C 288 40 292 120 250 160Z" /></g>
+    <% } %>
+  </svg>
+  <img src="/image/central-photo.jpeg" alt="<%= locals.alt || "" %>" />
+</div>
