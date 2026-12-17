@@ -1,93 +1,86 @@
-// routes/leaderboardRouter.js — Production Grade
+// routes/leaderboardRouter.js — rankings and score breakdowns (admin)
 "use strict";
 const express = require("express");
-const router = express.Router();
 const db = require("../config/db_admin");
+const HttpError = require("../middleware/httpError");
+const { text } = require("../services/domain");
 
-// GET /api/leaderboard
-// Query params: event (event name), group_id, school
+const router = express.Router();
+
+/**
+ * GET /leaderboard?event=&group_id=&school=&by=total|average
+ * Ranks are per event (per event and group when a group is chosen). Filtering by
+ * school only hides rows: it never turns a school's best into an overall winner.
+ */
 router.get("/leaderboard", async (req, res) => {
-  try {
-    const { event, group_id, school } = req.query;
+  const event = text(req.query.event);
+  const group = text(req.query.group_id);
+  const school = text(req.query.school);
+  const rankBy = req.query.by === "average" ? "average_score" : "total_score";
 
-    let sql = `
-      SELECT
-        se.unique_id,
-        se.NAME      AS student_name,
-        se.SCHOOL    AS school_name,
-        se.EVENT     AS event_name,
-        se.GROUP_ID  AS group_id,
-        COALESCE(SUM(ss.score), 0) AS total_score,
-        DENSE_RANK() OVER (
-          PARTITION BY se.EVENT
-          ORDER BY COALESCE(SUM(ss.score), 0) DESC
-        ) AS \`rank\`
-      FROM schoolevents se
-      INNER JOIN student_scores ss ON se.unique_id = ss.student_id
-      WHERE 1=1
-    `;
-    const params = [];
-
-    if (event) {
-      sql += " AND LOWER(TRIM(se.EVENT)) = LOWER(TRIM(?))";
-      params.push(event);
-    }
-    if (group_id) {
-      sql += " AND se.GROUP_ID = ?";
-      params.push(group_id);
-    }
-    if (school) {
-      sql += " AND LOWER(TRIM(se.SCHOOL)) = LOWER(TRIM(?))";
-      params.push(school);
-    }
-
-    sql += `
-      GROUP BY se.unique_id, se.NAME, se.SCHOOL, se.EVENT, se.GROUP_ID
-      ORDER BY se.EVENT, \`rank\`
-    `;
-
-    const [rows] = await db.query(sql, params);
-    res.json(rows || []);
-  } catch (err) {
-    console.error("leaderboard error:", err);
-    res.status(500).json({ error: "Failed to fetch leaderboard" });
+  const where = [];
+  const params = [];
+  if (event) {
+    where.push("LOWER(TRIM(se.EVENT)) = LOWER(?)");
+    params.push(event);
   }
+  if (group) {
+    where.push("se.GROUP_ID = ?");
+    params.push(group);
+  }
+  if (school) params.push(school);
+
+  const [rows] = await db.query(
+    `SELECT * FROM (
+       SELECT t.*, DENSE_RANK() OVER (PARTITION BY t.event_name ORDER BY t.${rankBy} DESC) AS position
+       FROM (
+         SELECT se.id, se.unique_id, se.NAME AS student_name, se.SCHOOL AS school_name,
+                se.EVENT AS event_name, se.GROUP_ID AS group_id,
+                SUM(ss.score) AS total_score,
+                COUNT(DISTINCT ss.judge_id) AS judge_count,
+                ROUND(SUM(ss.score) / GREATEST(COUNT(DISTINCT ss.judge_id), 1), 2) AS average_score
+         FROM schoolevents se JOIN student_scores ss ON ss.student_id = se.unique_id
+         ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+         GROUP BY se.id, se.unique_id, se.NAME, se.SCHOOL, se.EVENT, se.GROUP_ID
+       ) t
+     ) ranked
+     ${school ? "WHERE LOWER(TRIM(school_name)) = LOWER(?)" : ""}
+     ORDER BY event_name, position, student_name`,
+    params
+  );
+  res.json(rows.map(({ position, ...r }) => ({ ...r, rank: position })));
 });
 
-// GET /api/events — distinct event names
-router.get("/events", async (req, res) => {
-  try {
-    const [rows] = await db.query(
-      "SELECT DISTINCT EVENT AS event FROM schoolevents WHERE EVENT IS NOT NULL ORDER BY EVENT ASC"
-    );
-    res.json(rows || []);
-  } catch (err) {
-    res.status(500).json({ error: "Failed to fetch events" });
-  }
-});
+// GET /leaderboard/:id — who gave what, with comments
+router.get("/leaderboard/:id", async (req, res) => {
+  const [[student]] = await db.query(
+    `SELECT id, unique_id, NAME AS name, SCHOOL AS school, EVENT AS event, comments AS old_comment
+     FROM schoolevents WHERE id = ?`,
+    [Number(req.params.id) || 0]
+  );
+  if (!student) throw new HttpError(404, "Student not found.");
+  const [[scores], [comments]] = await Promise.all([
+    db.query(
+      `SELECT ss.judge_id, COALESCE(u.name, 'Unknown judge') AS judge, p.parameter_name AS criterion, p.max_score, ss.score
+       FROM student_scores ss JOIN event_parameters p ON p.parameter_id = ss.parameter_id
+       LEFT JOIN users u ON u.id = ss.judge_id
+       WHERE ss.student_id = ? ORDER BY judge, ss.judge_id, p.parameter_id`,
+      [student.unique_id]
+    ),
+    db.query("SELECT judge_id, comment FROM judge_comments WHERE student_ref = ?", [student.id]),
+  ]);
 
-// GET /api/groups — distinct group IDs
-router.get("/groups", async (req, res) => {
-  try {
-    const [rows] = await db.query(
-      "SELECT DISTINCT GROUP_ID AS group_id FROM schoolevents WHERE GROUP_ID IS NOT NULL ORDER BY GROUP_ID ASC"
-    );
-    res.json(rows || []);
-  } catch (err) {
-    res.status(500).json({ error: "Failed to fetch groups" });
+  const judges = new Map();
+  for (const s of scores) {
+    if (!judges.has(s.judge_id)) {
+      const comment = comments.find((c) => c.judge_id === s.judge_id)?.comment || "";
+      judges.set(s.judge_id, { judge: s.judge, total: 0, comment, scores: [] });
+    }
+    const j = judges.get(s.judge_id);
+    j.total += s.score;
+    j.scores.push({ criterion: s.criterion, score: s.score, max: s.max_score });
   }
-});
-
-// GET /api/schools — distinct schools (new endpoint for leaderboard filter)
-router.get("/schools", async (req, res) => {
-  try {
-    const [rows] = await db.query(
-      "SELECT DISTINCT SCHOOL AS school FROM schoolevents WHERE SCHOOL IS NOT NULL ORDER BY SCHOOL ASC"
-    );
-    res.json(rows || []);
-  } catch (err) {
-    res.status(500).json({ error: "Failed to fetch schools" });
-  }
+  res.json({ student, judges: [...judges.values()] });
 });
 
 module.exports = router;

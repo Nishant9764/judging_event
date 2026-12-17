@@ -1,78 +1,90 @@
+// routes/adminRouter.js — the admin page and its live overview data
+"use strict";
 const express = require("express");
-const adminRouter = express.Router();
-const db = require("../config/db_admin"); // promise pool
+const db = require("../config/db_admin");
+const { IN_ROOM, roomLabel } = require("../services/domain");
 
-adminRouter.get("/dashboard", async (req, res) => {
-  try {
-    const [[overviewRow]] = await db.query(`
-      SELECT
-        COUNT(DISTINCT SCHOOL) AS schools,
-        COUNT(DISTINCT EVENT) AS events,
-        COUNT(*) AS students
-      FROM schoolevents
-    `);
-    const [students] = await db.query("SELECT * FROM schoolevents ORDER BY EVENT, NAME");
+const router = express.Router();
 
-    // Fetch leaderboard results
-    const [results] = await db.query(`
-  SELECT 
-    se.NAME AS student_name,
-    se.SCHOOL AS school_name,
-    se.EVENT AS event_name,
-    se.GROUP_ID AS group_id,
-    se.unique_id,
+router.get("/", (req, res) => res.redirect("/admin/dashboard"));
+router.get("/dashboard", (req, res) => res.render("admin", { user: req.user }));
 
-    COALESCE(SUM(ss.score), 0) AS final_score,
+// GET /admin/dashboard-data — polled by the dashboard
+router.get("/dashboard-data", async (req, res) => {
+  const [[rooms], [judges], [progress], [[totals]], [help]] = await Promise.all([
+    db.query("SELECT * FROM rooms ORDER BY event_name, room_number"),
+    db.query(
+      `SELECT u.id, u.name, u.email, u.assignment_status, u.room_id, r.room_number, r.event_name
+       FROM users u LEFT JOIN rooms r ON r.id = u.room_id
+       WHERE u.role = 'Judge' ORDER BY u.name`
+    ),
+    db.query(
+      `SELECT r.id, COUNT(DISTINCT se.id) AS total, COUNT(DISTINCT ss.student_id) AS scored
+       FROM rooms r
+       JOIN schoolevents se ON ${IN_ROOM}
+       LEFT JOIN student_scores ss ON ss.student_id = se.unique_id
+       GROUP BY r.id`
+    ),
+    db.query(
+      `SELECT COUNT(*) AS students, COUNT(DISTINCT SCHOOL) AS schools, COUNT(DISTINCT EVENT) AS events,
+              COALESCE(SUM(is_selected), 0) AS present,
+              (SELECT COUNT(DISTINCT student_id) FROM student_scores) AS scored,
+              (SELECT COUNT(*) FROM schoolevents WHERE room IS NULL OR room = '') AS unroomed
+       FROM schoolevents`
+    ),
+    db.query(
+      `SELECT id, judge_name, room_number, message, status, created_at FROM help_requests
+       WHERE status IN ('pending','acknowledged')
+       ORDER BY status = 'pending' DESC, created_at DESC LIMIT 50`
+    ),
+  ]);
 
-    DENSE_RANK() OVER (
-      PARTITION BY se.EVENT 
-      ORDER BY COALESCE(SUM(ss.score), 0) DESC
-    ) AS \`rank\`
+  const progressById = new Map(progress.map((p) => [p.id, p]));
+  const roomsData = rooms.map((r) => ({
+    id: r.id,
+    room_number: r.room_number,
+    event_name: r.event_name,
+    capacity: r.capacity || 3,
+    status: r.status || "open",
+    judge_done: !!r.judge_done,
+    totalStudents: progressById.get(r.id)?.total || 0,
+    scoredStudents: progressById.get(r.id)?.scored || 0,
+    judges: judges
+      .filter((j) => j.room_id === r.id)
+      .map(({ id, name, assignment_status }) => ({ id, name, assignment_status })),
+  }));
 
-  FROM schoolevents se
-
-  LEFT JOIN student_scores ss 
-    ON ss.student_id = se.unique_id
-
-  GROUP BY 
-    se.unique_id,
-    se.NAME,
-    se.SCHOOL,
-    se.EVENT,
-    se.GROUP_ID
-
-  ORDER BY 
-    se.EVENT, \`rank\`
-`);
-
-    // Scoring stats
-    const [[scoreStats]] = await db.query(`
-      SELECT
-        COUNT(DISTINCT student_id) AS judged_students
-      FROM student_scores
-    `).catch(() => [[{ judged_students: 0 }]]);
-
-    const total_students = overviewRow.students || 0;
-    const judged_students = scoreStats ? scoreStats.judged_students : 0;
-    const completion_pct = total_students > 0 ? Math.round((judged_students / total_students) * 100) : 0;
-
-    res.render("admin", {
-      stats: {
-        ...overviewRow,
-        total_students,
-        judged_students,
-        completion_pct,
-      },
-      students,
-      results: results || [],
-    });
-  } catch (err) {
-    console.error("Admin dashboard error:", err);
-    res.status(500).send("Error loading dashboard");
+  const alerts = [];
+  const isOpen = (r) => r.status !== "closed";
+  roomsData.filter((r) => isOpen(r) && r.judge_done).forEach((r) =>
+    alerts.push({ type: "ready", message: `${roomLabel(r.room_number)} (${r.event_name}): all judges are done. Ready for final close.` })
+  );
+  if (totals.unroomed) {
+    alerts.push({ type: "warn", message: `${totals.unroomed} student(s) have no room yet, so no judge can see them.` });
   }
+  roomsData.filter((r) => isOpen(r) && !r.judges.length).forEach((r) =>
+    alerts.push({ type: "warn", message: `${roomLabel(r.room_number)} (${r.event_name}) has no judge yet.` })
+  );
+  judges.filter((j) => j.assignment_status === "completed" && j.room_number).forEach((j) =>
+    alerts.push({ type: "done", message: `${j.name} finished scoring in ${roomLabel(j.room_number)}.` })
+  );
+
+  res.json({
+    totals: {
+      ...totals,
+      rooms: rooms.length,
+      openRooms: roomsData.filter((r) => isOpen(r) && !r.judge_done).length,
+      readyRooms: roomsData.filter((r) => isOpen(r) && r.judge_done).length,
+      closedRooms: roomsData.filter((r) => !isOpen(r)).length,
+      judges: judges.length,
+      assignedJudges: judges.filter((j) => j.room_id !== null).length,
+      completedJudges: judges.filter((j) => j.room_id !== null && j.assignment_status === "completed").length,
+    },
+    rooms: roomsData,
+    judges,
+    help,
+    alerts: alerts.slice(0, 25),
+  });
 });
 
-const adminController = require("../controllers/adminController");
-adminRouter.post("/update-status", adminController.updateStudentStatus);
-
-module.exports = adminRouter;
+module.exports = router;
