@@ -3,4 +3,4 @@ node_modules/
 *.log
 .DS_Store
 .Database.txt
-
+DEPLOY_README.md
